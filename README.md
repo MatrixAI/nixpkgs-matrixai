@@ -136,9 +136,9 @@ can use `projectFromRoot` and its `buildNpmPackage` adapter instead.
 
 The launcher discovers plain Git SSH sources without an organization or host
 allowlist. npm handles ordinary Git sources after discovery. Hermetic producer
-inputs currently support registry archives and compatible Git SSH flake
-artifacts, not ordinary Git sources, workspaces, or local files. Existing
-schema-1 producer revisions must be migrated. See the
+inputs support registry archives, compatible Git SSH flake artifacts, and
+ordinary Git SSH sources with reproducible preparation inputs. Existing schema-1
+producer revisions must be migrated. See the
 [bridge documentation](lib/npm-bridge/README.md) for integration and limits.
 
 ### Package registry and overlay model

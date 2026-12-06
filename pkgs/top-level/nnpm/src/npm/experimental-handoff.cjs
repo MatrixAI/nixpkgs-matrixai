@@ -40,7 +40,8 @@ if (
   config == null || typeof config !== 'object' || Array.isArray(config) ||
   config.version !== 1 || !Array.isArray(config.managedSources) ||
   !Array.isArray(config.artifacts) || config.artifacts.length > 4096 ||
-  config.managedSources.length > 4096
+  config.managedSources.length > 4096 || !Array.isArray(config.sources ?? []) ||
+  (config.sources ?? []).length + config.artifacts.length > 4096
 ) {
   throw new Error('Invalid experimental artifact map');
 }
@@ -58,6 +59,7 @@ function sourceUrl(value) {
 
 const managed = new Set(config.managedSources.map(sourceUrl));
 const artifacts = new Map();
+const sourceInputs = new Map();
 const ordinary = new Set();
 const discoveredProducers = new Set();
 const providerPath = process.env.NNPM_EXPERIMENTAL_PROVIDER;
@@ -98,16 +100,34 @@ for (const item of config.artifacts) {
   if (artifacts.has(key)) throw new Error(`Duplicate experimental artifact source: ${key}`);
   artifacts.set(key, item);
 }
+for (const item of config.sources ?? []) {
+  const source = sourceUrl(item?.source);
+  if (
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(item.revision) ||
+    typeof item.directory !== 'string' || !path.isAbsolute(item.directory) ||
+    typeof item.name !== 'string' || item.name === '' ||
+    typeof item.version !== 'string' || item.version === ''
+  ) {
+    throw new Error('Git source input requires an exact identity and absolute directory');
+  }
+  const key = `${source}#${item.revision}`;
+  if (sourceInputs.has(key) || artifacts.has(key)) throw new Error('Duplicate Git producer input');
+  sourceInputs.set(key, item);
+}
 
 // Load pacote first so its cyclic fetcher imports finish before patching.
 require(pacotePath);
 const GitFetcher = require(path.join(pacotePath, 'lib', 'git.js'));
 const FileFetcher = require(path.join(pacotePath, 'lib', 'file.js'));
+const DirFetcher = require(path.join(pacotePath, 'lib', 'dir.js'));
 const symbols = require(path.join(pacotePath, 'lib', 'util', 'protected.js'));
 const PackageJson = require(path.join(npmRoot, 'node_modules', '@npmcli', 'package-json'));
 const npa = require(path.join(npmRoot, 'node_modules', 'npm-package-arg'));
 const { ReadStream } = require(path.join(npmRoot, 'node_modules', 'fs-minipass'));
 const ssri = require(path.join(npmRoot, 'node_modules', 'ssri'));
+const cacache = require(path.join(npmRoot, 'node_modules', 'cacache'));
+const { Minipass } = require(path.join(npmRoot, 'node_modules', 'minipass'));
+const spawn = require(path.join(npmRoot, 'node_modules', '@npmcli', 'promise-spawn'));
 const Edge = require(path.join(npmRoot, 'node_modules', '@npmcli', 'arborist', 'lib', 'edge.js'));
 const originalResolve = GitFetcher.prototype.resolve;
 const originalManifest = GitFetcher.prototype.manifest;
@@ -165,6 +185,17 @@ function npmGitIdentity(value) {
 
 function requestedGitSource(fetcher) {
   return npmGitIdentity(fetcher.spec.rawSpec).split('#', 1)[0];
+}
+
+function selectedSource(fetcher) {
+  const identity = fetcher.resolved || fetcher.spec.rawSpec;
+  const selected = sourceInputs.get(identity) ?? sourceInputs.get(npmGitIdentity(identity));
+  if (selected != null && /^git\+(?:ssh|https):\/\//.test(fetcher.spec.rawSpec)) {
+    const requested = requestedGitSource(fetcher);
+    const expected = npmGitIdentity(`${selected.source}#${selected.revision}`).split('#', 1)[0];
+    if (requested !== expected) throw new Error('Resolved Git source differs from the requested source');
+  }
+  return selected;
 }
 
 // For non-hosted Git sources, this npm version can consider different exact
@@ -308,7 +339,8 @@ async function compareMetadata(expected, actual, selected, label) {
 
 function readProjectLock(root) {
   if (locks.has(root)) return locks.get(root);
-  if (locks.size >= 4) throw new Error('Experimental handoff supports at most four project lockfiles');
+  const limit = sourceInputs.size === 0 ? 4 : 4096;
+  if (locks.size >= limit) throw new Error('Experimental handoff exceeds the project lockfile limit');
   const promise = (async () => {
     const { readLockfile } = await import('../lockfile/index.mjs');
     let lock;
@@ -386,8 +418,65 @@ function selectedManifest(fetcher, selected) {
   return result;
 }
 
+async function sourceManifest(fetcher, selected) {
+  if (fetcher.package != null) return fetcher.package;
+  const manifest = await fetcher[symbols.readPackageJson](selected.directory);
+  if (manifest.name !== selected.name || manifest.version !== selected.version) {
+    throw new Error('Git source identity differs from its preparation input');
+  }
+  await validateMetadata(fetcher, selected, manifest);
+  fetcher.package = { ...manifest, _resolved: fetcher.resolved, _from: fetcher.from };
+  return fetcher.package;
+}
+
+async function makeWritable(directory) {
+  for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+    const target = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    const info = await fs.promises.stat(target);
+    await fs.promises.chmod(target, info.mode | 0o200);
+    if (entry.isDirectory()) await makeWritable(target);
+  }
+}
+
+function sourceTarball(fetcher, selected) {
+  const stream = new Minipass();
+  stream.resolved = fetcher.resolved;
+  stream.from = fetcher.from;
+  void cacache.tmp.withTmp(fetcher.cache, { tmpPrefix: 'git-source' }, async (directory) => {
+    await fs.promises.cp(selected.directory, directory, { recursive: true, verbatimSymlinks: true });
+    await makeWritable(directory);
+    const noPrepare = process.env._PACOTE_NO_PREPARE_?.split('\n') ?? [];
+    if (!noPrepare.includes(fetcher.resolved)) {
+      noPrepare.push(fetcher.resolved);
+      // A producer can only use the source's pre-fetched, committed lockfile.
+      // Unlike a normal Git install, fail if the manifest and lock disagree.
+      await spawn('npm', ['ci', '--force', ...fetcher.npmCliConfig, '--offline'], {
+        cwd: directory,
+        env: { ...process.env, _PACOTE_NO_PREPARE_: noPrepare.join('\n') },
+      }, { message: 'git dep preparation failed' });
+    }
+    if (!fetcher.Arborist) throw new Error('Git source packaging requires Arborist');
+    const dir = new DirFetcher(`file:${directory}`, {
+      ...fetcher.opts, Arborist: fetcher.Arborist, resolved: null, integrity: null,
+    });
+    await new Promise((resolve, reject) => {
+      const content = dir[symbols.tarballFromResolved]();
+      content.on('error', reject);
+      content.on('end', resolve);
+      content.pipe(stream);
+    });
+  }).catch((error) => stream.emit('error', error));
+  return stream;
+}
+
 GitFetcher.prototype.resolve = async function () {
   const resolved = await originalResolve.call(this);
+  const source = selectedSource(this);
+  if (source != null) {
+    await sourceManifest(this, source);
+    return resolved;
+  }
   await ensureArtifact(this);
   const selected = select(this);
   if (selected != null) await selectedManifest(this, selected);
@@ -395,6 +484,7 @@ GitFetcher.prototype.resolve = async function () {
 };
 
 GitFetcher.prototype.manifest = async function () {
+  if (selectedSource(this) != null) return sourceManifest(this, selectedSource(this));
   const requestedSource = this.spec.rawSpec.split('#', 1)[0];
   if (managed.has(requestedSource) || (discoverGitSsh && requestedSource.startsWith('git+ssh://'))) {
     // npm resolves tags and semver requests to a commit before lookup. This may
@@ -402,12 +492,16 @@ GitFetcher.prototype.manifest = async function () {
     if (!this.resolved) await this.resolve();
     else await ensureArtifact(this);
   }
+  const source = selectedSource(this);
+  if (source != null) return sourceManifest(this, source);
   const selected = select(this);
   if (selected == null) return originalManifest.call(this);
   return selectedManifest(this, selected);
 };
 
 GitFetcher.prototype[symbols.tarballFromResolved] = function () {
+  const source = selectedSource(this);
+  if (source != null) return sourceTarball(this, source);
   const selected = select(this);
   if (selected == null) return originalTarball.call(this);
   // Supply an already-prepared distribution, bypassing Git source preparation.

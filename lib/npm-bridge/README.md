@@ -57,9 +57,13 @@ Existing schema-1 producer revisions are not compatible.
 
 ## Current limits
 
-- Hermetic producer inputs support integrity-locked registry archives and exact
-  Git SSH flake artifacts. Ordinary Git sources, workspaces, local dependencies,
-  and some bundled dependency graphs are not supported there.
+- Hermetic producer inputs support integrity-locked registry archives, exact Git
+  SSH flake artifacts, and ordinary Git SSH sources. Git sources that need
+  preparation require a committed, matching version-3 npm lockfile and a
+  supported locked preparation closure. Git workspaces, preparation cycles,
+  local dependencies, and bundled Git sources are not supported there.
+- Exact managed Git overrides and accept alternatives are not supported by the
+  launcher. Git range overrides are not subject to that specific restriction.
 - Offline discovery fails without a previously selected artifact. This does not
   constrain npm or package lifecycle scripts from accessing the network.
 - Lockfile-only installation may realize an archive to inspect its manifest.

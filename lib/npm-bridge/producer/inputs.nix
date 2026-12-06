@@ -6,6 +6,7 @@
   fetchTree ? builtins.fetchTree,
   readDir ? builtins.readDir,
   getFlake ? builtins.getFlake,
+  ancestors ? [ ],
 }:
 let
   discover = import ../../../pkgs/top-level/nnpm/src/nix/discover.nix;
@@ -60,15 +61,33 @@ let
         test "''${#archives[@]}" -eq 1
         mv "''${archives[0]}" "$out"
       '';
+      identity = "${source}#${revision}";
+      sourceFiles = readDir tree.outPath;
+      lockName =
+        if builtins.hasAttr "npm-shrinkwrap.json" sourceFiles then
+          "npm-shrinkwrap.json"
+        else if builtins.hasAttr "package-lock.json" sourceFiles then
+          "package-lock.json"
+        else
+          null;
+      preparationLock = builtins.fromJSON (builtins.readFile "${tree.outPath}/${lockName}");
+      preparationInputs = import ./inputs.nix {
+        inherit
+          pkgs
+          nodejs
+          system
+          fetchTree
+          readDir
+          getFlake
+          ;
+        packageLock = preparationLock;
+        ancestors = ancestors ++ [ identity ];
+      };
     in
     assert (tree.rev or null) == revision || throw "${source}: fetched Git revision differs from lock";
     assert
-      !requiresPreparation
-      || throw "${source}#${revision}: Git source requires a reproducible preparation dependency closure";
-    assert
       !hasBundledDependencies || throw "${source}#${revision}: bundled Git sources are unsupported";
-    {
-      artifact = archive;
+    let
       descriptor = {
         inherit (package) name version;
         dependencies = package.dependencies or { };
@@ -78,7 +97,24 @@ let
         engines = package.engines or { };
         bin = package.bin or { };
       };
-    };
+    in
+    if !requiresPreparation then
+      { inherit archive descriptor; }
+    else
+      assert !(builtins.hasAttr "workspaces" package) || throw "${identity}: Git workspaces are unsupported";
+      assert !(builtins.elem identity ancestors) || throw "${identity}: Git preparation dependency cycle";
+      assert builtins.length ancestors < 64 || throw "${identity}: Git preparation dependency depth exceeds 64";
+      assert lockName != null || throw "${identity}: Git preparation requires a committed npm lockfile";
+      assert
+        (preparationLock.packages."".name or null) == package.name
+        && (preparationLock.packages."".version or null) == package.version
+        || throw "${identity}: Git preparation lockfile root differs from its manifest";
+      {
+        kind = "source";
+        inherit descriptor;
+        directory = "${tree.outPath}";
+        plan = toString preparationInputs;
+      };
   gitSelections = builtins.listToAttrs (
     map (
       location:
@@ -99,7 +135,7 @@ let
         };
         selection =
           if result.kind == "flake" then
-            result.selection
+            { archive = result.selection.artifact; inherit (result.selection) descriptor; }
           else if result.kind == "npm" then
             staticGitSelection source revision
           else
@@ -107,12 +143,16 @@ let
       in
       {
         name = resolved;
-        value = {
-          kind = "artifact";
-          inherit source revision;
-          archive = toString selection.artifact;
-          inherit (selection) descriptor;
-        };
+        value =
+          if (selection.kind or "artifact") == "source" then
+            selection // { inherit source revision; }
+          else
+            {
+              kind = "artifact";
+              inherit source revision;
+              archive = toString selection.archive;
+              inherit (selection) descriptor;
+            };
       }
     ) gitLocations
   );
@@ -162,6 +202,12 @@ let
       value = builtins.removeAttrs entry [ "kind" ];
     }) (builtins.filter (entry: entry.kind == "artifact") entries)
   );
+  sourceEntries = builtins.listToAttrs (
+    map (entry: {
+      name = "${entry.source}#${entry.revision}";
+      value = builtins.removeAttrs entry [ "kind" ];
+    }) (builtins.filter (entry: entry.kind == "source") entries)
+  );
 in
 assert packageLock.lockfileVersion == 3 || throw "nnpm producer requires an npm version 3 lockfile";
 pkgs.writeText "nnpm-producer-inputs.json" (
@@ -169,5 +215,6 @@ pkgs.writeText "nnpm-producer-inputs.json" (
     version = 1;
     registry = builtins.attrValues registryEntries;
     artifacts = builtins.attrValues artifactEntries;
+    sources = builtins.attrValues sourceEntries;
   }
 )

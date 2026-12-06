@@ -12,19 +12,42 @@ async function prepare(planPath, cachePath, mapPath, npmRoot) {
   if (![planPath, cachePath, mapPath, npmRoot].every((value) => typeof value === 'string' && path.isAbsolute(value))) {
     throw new Error('Expected absolute producer plan, cache, map, and npm paths');
   }
-  const info = await stat(planPath);
-  if (!info.isFile() || info.size > 16 * 1024 * 1024) {
-    throw new Error('Producer plan must be a regular file no larger than 16 MiB');
-  }
-  const plan = JSON.parse(await readFile(planPath, 'utf8'));
-  if (plan?.version !== 1 || !Array.isArray(plan.registry) || !Array.isArray(plan.artifacts)) {
-    throw new Error('Invalid producer input plan');
+  const plans = [];
+  const pending = [planPath];
+  const seenPlans = new Set();
+  let planBytes = 0;
+  while (pending.length !== 0) {
+    const current = pending.pop();
+    if (seenPlans.has(current)) continue;
+    if (seenPlans.size >= 4096 || !path.isAbsolute(current)) {
+      throw new Error('Invalid or excessive producer preparation plans');
+    }
+    seenPlans.add(current);
+    const info = await stat(current);
+    planBytes += info.size;
+    if (!info.isFile() || planBytes > 16 * 1024 * 1024) {
+      throw new Error('Producer plans must be regular files totaling no more than 16 MiB');
+    }
+    const plan = JSON.parse(await readFile(current, 'utf8'));
+    if (
+      plan?.version !== 1 || !Array.isArray(plan.registry) ||
+      !Array.isArray(plan.artifacts) || !Array.isArray(plan.sources ?? [])
+    ) {
+      throw new Error('Invalid producer input plan');
+    }
+    for (const source of plan.sources ?? []) {
+      if (typeof source?.plan !== 'string' || !path.isAbsolute(source.plan)) {
+        throw new Error('Invalid Git preparation plan');
+      }
+      pending.push(source.plan);
+    }
+    plans.push(plan);
   }
   const cacache = require(path.join(npmRoot, 'node_modules', 'cacache'));
   const ssri = require(path.join(npmRoot, 'node_modules', 'ssri'));
   const cache = path.join(cachePath, '_cacache');
   const cachedIntegrity = new Set();
-  for (const item of plan.registry) {
+  for (const item of plans.flatMap((plan) => plan.registry)) {
     if (typeof item?.archive !== 'string' || !path.isAbsolute(item.archive) || typeof item.integrity !== 'string') {
       throw new Error('Invalid registry archive input');
     }
@@ -45,7 +68,7 @@ async function prepare(planPath, cachePath, mapPath, npmRoot) {
   const artifacts = [];
   const managedSources = new Set();
   const identities = new Map();
-  for (const item of plan.artifacts) {
+  for (const item of plans.flatMap((plan) => plan.artifacts)) {
     if (
       typeof item?.source !== 'string' || typeof item.revision !== 'string' ||
       typeof item.archive !== 'string' || !path.isAbsolute(item.archive) ||
@@ -74,8 +97,35 @@ async function prepare(planPath, cachePath, mapPath, npmRoot) {
       descriptor: item.descriptor,
     });
   }
-  const map = `${JSON.stringify({ version: 1, managedSources: [...managedSources], artifacts })}\n`;
-  if (artifacts.length > 4096 || managedSources.size > 4096 || Buffer.byteLength(map) > 4 * 1024 * 1024) {
+  const sources = [];
+  for (const item of plans.flatMap((plan) => plan.sources ?? [])) {
+    if (
+      typeof item?.source !== 'string' || typeof item.revision !== 'string' ||
+      typeof item.directory !== 'string' || !path.isAbsolute(item.directory) ||
+      typeof item.descriptor?.name !== 'string' || typeof item.descriptor?.version !== 'string'
+    ) {
+      throw new Error('Invalid Git source input');
+    }
+    const key = `${item.source}#${item.revision}`;
+    const previous = identities.get(key);
+    if (previous != null) {
+      if (!isDeepStrictEqual(previous, item)) {
+        throw new Error('Conflicting producer inputs for the same Git identity');
+      }
+      continue;
+    }
+    identities.set(key, item);
+    sources.push({
+      source: item.source,
+      revision: item.revision,
+      directory: item.directory,
+      name: item.descriptor.name,
+      version: item.descriptor.version,
+      descriptor: item.descriptor,
+    });
+  }
+  const map = `${JSON.stringify({ version: 1, managedSources: [...managedSources], artifacts, sources })}\n`;
+  if (artifacts.length + sources.length > 4096 || managedSources.size > 4096 || Buffer.byteLength(map) > 4 * 1024 * 1024) {
     throw new Error('Producer artifact map exceeds handoff limits');
   }
   await writeFile(mapPath, map, {
