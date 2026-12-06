@@ -181,8 +181,13 @@ Edge.prototype.satisfiedBy = function (node) {
     return discoverGitSsh && value.startsWith('git+ssh://') &&
       (!ordinary.has(normalized) || discoveredProducers.has(source));
   };
-  if ((isManaged(requested) || isManaged(raw)) && (this.overrides?.keySpec || this.accept)) {
-    throw new Error('Managed Git overrides and accept alternatives are not supported by the experiment');
+  if (
+    (isManaged(requested) || isManaged(raw)) && (this.overrides?.keySpec || this.accept) &&
+    [requested, raw, this.overrides?.keySpec, this.accept].some(
+      (value) => typeof value === 'string' && /#(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value),
+    )
+  ) {
+    throw new Error('Exact managed Git overrides and accept alternatives are not supported by the experiment');
   }
   if (
     isManaged(requested) &&
