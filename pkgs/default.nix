@@ -5,6 +5,7 @@ let
     topLevel = {
       matrixai-lint = ./top-level/matrixai-lint.nix;
       matrixai-public-hello = ./top-level/matrixai-public-hello.nix;
+      nnpm = ./top-level/nnpm;
       polykey-cli = ./top-level/polykey-cli.nix;
       structured-madr = ./top-level/structured-madr;
       vl-convert = ./top-level/vl-convert;
