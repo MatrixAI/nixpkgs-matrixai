@@ -112,49 +112,34 @@ If a wrapper producer flake such as `nixpkgs-matrixai-private` is the only Matri
 
 ### Prepared npm dependencies (`lib.npmBridge`)
 
-`lib.npmBridge.consumer` builds an npm dependency import from a consumer's
-manifest and lockfile. Registry dependencies retain their locked sources.
-Matrix AI Git dependencies selected from the lockfile use prepared producer
-archives and are checked against their locked version and metadata. The lockfile
-remains the authority for exact selections; the bridge does not update it during
-evaluation.
+`lib.npmBridge` connects npm's lockfile to pre-realized Nix build inputs and an
+npm launcher. npm remains responsible for selecting versions and Git revisions.
+The launcher uses a flake-produced npm archive when a selected Git SSH revision
+exports a compatible artifact, without replacing its Git lock identity.
 
 ```nix
-npmConsumer = nixpkgs-matrixai.lib.npmBridge.consumer;
-npmProducer = nixpkgs-matrixai.lib.npmBridge.producer;
-npmDependencies = npmConsumer.dependenciesFromRoot {
+npmLibrary = nixpkgs-matrixai.lib.npmBridge.producer.libraryFromRoot {
   inherit pkgs nodejs;
+  gitignore = nixpkgs-matrixai.lib.gitignore;
   root = ./.;
+  self = inputs.self;
 };
-npmEnvironment = npmConsumer.environment {
-  inherit pkgs nodejs npmDependencies;
-};
-inherit (npmEnvironment) installedDependencies setupDependencies;
-sourceProvenance = npmProducer.sourceProvenance inputs.self;
+inherit (npmLibrary) installedDependencies setupDependencies npmBuild npmPackage;
 ```
 
-`lib.npmBridge.producer` supplies reusable library build and npm archive
-constructors. Its `libraryFromRoot` convenience function composes the consumer
-dependency import with a library build that runs `npm run build` and produces
-`dist`. It returns the separate `npmBuild` and `npmPackage` derivations. Its
-lower-level `npmBuild` constructor has the same build and output convention; it
-is not a generic producer for all npm packages. The composition accepts a
-Gitignore library, the flake source, and the flake's `self` metadata. Callers
-can also provide a separately filtered source and runtime provider metadata;
-otherwise direct prepared runtime dependencies are advertised from the lock.
-The lower-level constructors accept individual manifest paths and dependency
-inputs when the standard composition is unsuitable. The resulting archive does
-not bundle the dependency tree. The composition also returns the consumer npm
-wrapper so a development shell can put it ahead of the ordinary npm executable.
-Shell activation does not itself need to run an installation.
+The library constructor runs the package build and creates a schema-2 npm
+archive. It returns the full installed dependency tree for checks, a reusable
+build output, and an npm launcher for the development shell. A build-only
+projection can exclude specified development dependencies while leaving the
+distributed manifest and the full test dependencies unchanged. Applications
+can use `projectFromRoot` and its `buildNpmPackage` adapter instead.
 
-Automatic selection currently covers scoped Matrix AI Git SSH dependencies
-resolved to 40-character commits. Other Git dependencies require explicit
-prepared selections and otherwise fail rather than silently fetching sources.
-The bridge's Git override support accepts only a restricted range syntax; it
-does not claim general npm override compatibility.
-See the [bridge documentation](lib/npm-bridge/README.md) for diagrams and the
-steps for adding and upgrading direct and transitive dependencies.
+The launcher discovers plain Git SSH sources without an organization or host
+allowlist. npm handles ordinary Git sources after discovery. Hermetic producer
+inputs currently support registry archives and compatible Git SSH flake
+artifacts, not ordinary Git sources, workspaces, or local files. Existing
+schema-1 producer revisions must be migrated. See the
+[bridge documentation](lib/npm-bridge/README.md) for integration and limits.
 
 ### Package registry and overlay model
 

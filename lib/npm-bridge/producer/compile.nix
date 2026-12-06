@@ -21,7 +21,7 @@ let
   };
 in
 pkgs.stdenv.mkDerivation {
-  pname = "npm-build";
+  pname = "nnpm-producer-build";
   version = "0";
   src = buildSource;
   nativeBuildInputs = [ nodejs ];

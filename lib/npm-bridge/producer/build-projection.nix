@@ -1,3 +1,4 @@
+# Derive build-only inputs from the locked graph without changing source identities.
 {
   lib,
   package,
@@ -58,31 +59,35 @@ let
     in
     builtins.filter (entry: entry != null) (map resolveEdge (builtins.attrNames dependencies));
 
-  walk =
-    queue: seen:
-    if queue == [ ] then
-      seen
-    else
-      let
-        modulePath = builtins.head queue;
-        rest = builtins.tail queue;
-        module = if modulePath == "" then reducedRoot else packages.${modulePath};
-      in
-      if builtins.hasAttr modulePath seen then
-        walk rest seen
-      else if module.link or false then
-        throw "Cannot project build dependencies through workspace link ${modulePath}"
-      else if
-        builtins.any (bundled: bundled != false && bundled != [ ]) [
-          (module.bundleDependencies or [ ])
-          (module.bundledDependencies or [ ])
-        ]
-      then
-        throw "Cannot project bundled dependencies for ${modulePath}"
-      else
-        walk (rest ++ edges modulePath module) (seen // { ${modulePath} = true; });
-
-  visited = walk [ "" ] { };
+  visited = builtins.listToAttrs (
+    map
+      (item: {
+        name = item.key;
+        value = true;
+      })
+      (
+        builtins.genericClosure {
+          startSet = [ { key = ""; } ];
+          operator =
+            item:
+            let
+              modulePath = item.key;
+              module = if modulePath == "" then reducedRoot else packages.${modulePath};
+            in
+            if module.link or false then
+              throw "Cannot project build dependencies through workspace link ${modulePath}"
+            else if
+              builtins.any (bundled: bundled != false && bundled != [ ]) [
+                (module.bundleDependencies or [ ])
+                (module.bundledDependencies or [ ])
+              ]
+            then
+              throw "Cannot project bundled dependencies for ${modulePath}"
+            else
+              map (target: { key = target; }) (edges modulePath module);
+        }
+      )
+  );
 in
 assert
   packageLock.lockfileVersion == 3 || throw "Build dependency projection requires lockfile version 3";
