@@ -38,7 +38,7 @@ let
         cp ${dependencyLockFile} "$out/package-lock.json"
       '';
   inputs = import ./producer/inputs.nix {
-    inherit pkgs system;
+    inherit pkgs nodejs system;
     packageLock = selectedLock;
   };
   installedDependencies =

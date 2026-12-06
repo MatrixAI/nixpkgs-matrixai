@@ -1,5 +1,6 @@
 {
   pkgs,
+  nodejs ? pkgs.nodejs_24,
   system,
   packageLock,
   fetchTree ? builtins.fetchTree,
@@ -18,6 +19,66 @@ let
   gitLocations = builtins.filter (
     location: parseGit (packageLock.packages.${location}.resolved or null) != null
   ) locations;
+  staticGitSelection =
+    source: revision:
+    let
+      tree = fetchTree {
+        type = "git";
+        url = builtins.substring 4 (builtins.stringLength source - 4) source;
+        rev = revision;
+        allRefs = true;
+      };
+      package = builtins.fromJSON (builtins.readFile "${tree.outPath}/package.json");
+      scripts = package.scripts or { };
+      preparationScripts = [
+        "postinstall"
+        "build"
+        "preinstall"
+        "install"
+        "prepack"
+        "prepare"
+      ];
+      requiresPreparation =
+        builtins.hasAttr "workspaces" package
+        || builtins.any (
+          script: builtins.hasAttr script scripts && scripts.${script} != ""
+        ) preparationScripts;
+      hasBundledDependencies = builtins.any (value: value != false && value != [ ]) [
+        (package.bundleDependencies or [ ])
+        (package.bundledDependencies or [ ])
+      ];
+      archive = pkgs.runCommand "nnpm-static-git-package.tgz" { nativeBuildInputs = [ nodejs ]; } ''
+        mkdir source pack
+        cp -R ${tree.outPath}/. source/
+        chmod -R u+w source
+        cd source
+        export HOME="$TMPDIR/home"
+        export npm_config_cache="$TMPDIR/npm-cache"
+        mkdir -p "$HOME"
+        npm pack --offline --ignore-scripts --pack-destination ../pack
+        archives=(../pack/*.tgz)
+        test "''${#archives[@]}" -eq 1
+        mv "''${archives[0]}" "$out"
+      '';
+    in
+    assert (tree.rev or null) == revision || throw "${source}: fetched Git revision differs from lock";
+    assert
+      !requiresPreparation
+      || throw "${source}#${revision}: Git source requires a reproducible preparation dependency closure";
+    assert
+      !hasBundledDependencies || throw "${source}#${revision}: bundled Git sources are unsupported";
+    {
+      artifact = archive;
+      descriptor = {
+        inherit (package) name version;
+        dependencies = package.dependencies or { };
+        optionalDependencies = package.optionalDependencies or { };
+        peerDependencies = package.peerDependencies or { };
+        peerDependenciesMeta = package.peerDependenciesMeta or { };
+        engines = package.engines or { };
+        bin = package.bin or { };
+      };
+    };
   gitSelections = builtins.listToAttrs (
     map (
       location:
@@ -39,8 +100,10 @@ let
         selection =
           if result.kind == "flake" then
             result.selection
+          else if result.kind == "npm" then
+            staticGitSelection source revision
           else
-            throw "${resolved}: hermetic producer inputs require a supported flake artifact";
+            throw "${resolved}: producer artifact is unavailable for ${system}";
       in
       {
         name = resolved;
